@@ -21,7 +21,7 @@
  *                0x00700000..0x00900000  wlan            2 MiB (RO, 196608 B MT7916 caldata + backup paramtag)
  *                0x00900000..0x01100000  usercfg         8 MiB (RO, backup bob_GN28L96_gpon.bin)
  *                0x01100000..0x01700000  middle          6 MiB (RO, exact OEM partition label)
- *                0x01700000..0x03f00000  kernel         40 MiB (OEM kernel1 slot = kernel + SquashFS
+ *                0x01700000..0x03f00000  kernel1        40 MiB (OEM kernel1 slot = kernel + SquashFS
  *                                                  rootfs, stock zxboot 0x99999999 FIT)
  *                0x03f00000..0x06700000  kernel2        40 MiB (OEM slot B, RO)
  *                0x06700000..0x09900000  rootfs_data    50 MiB (OEM osgi1 reclaimed as dedicated
@@ -295,7 +295,7 @@
 			 * calibration partitions (0x00000000..0x01700000),
 			 * OEM kernel2 / osgi2 / plugin_data read-only, and the
 			 * trailing 1 MiB SPI-NAND BBT guard.
-			 *  - kernel      (40 MiB @ 0x01700000): stock zxboot
+			 *  - kernel1     (40 MiB @ 0x01700000): stock zxboot
 			 *                "kernel1" slot = 0x99999999 FIT kernel +
 			 *                SquashFS rootfs (kernel + rootfs in one)
 			 *  - kernel2     (40 MiB @ 0x03f00000): OEM slot B, RO
@@ -307,9 +307,8 @@
 			 *  - plugin_data (53 MiB @ 0x0cb00000): OEM, RO
 			 */
 			partition@1700000 {
-				label = "kernel";
+				label = "kernel1";
 				reg = <0x01700000 0x02800000>;
-				read-only;
 			};
 
 			partition@3f00000 {

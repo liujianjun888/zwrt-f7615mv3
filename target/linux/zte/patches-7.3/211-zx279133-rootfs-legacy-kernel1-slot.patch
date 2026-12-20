@@ -1,0 +1,33 @@
+Subject: [PATCH] soc: zte: find the rootfs on legacy combined kernel1 slots (F7615MV3)
+--- a/drivers/soc/zte/zx279133-rootfs.c
++++ b/drivers/soc/zte/zx279133-rootfs.c
+@@ -352,6 +352,29 @@
+ 	register_mtd_user(&zx279133_rootfs_notifier);
+ 	return 0;
+ }
++
++/*
++ * Legacy ONU boards (ZTE ZXHN F7615MV3 and homologous XG-PON/10G-EPON models)
++ * keep the vendor 0x99999999 header plus SquashFS inside a combined slot named
++ * "kernel1" and never publish the SR1010 versioninfo record. Probe that slot by
++ * MTD name so the read-only "rootfs" device appears without any bootloader
++ * cmdline root= handover.
++ */
++static int __init zx279133_rootfs_probe_legacy_slot(void)
++{
++	if (sg351_mode || bootinfo.rootfs_size)
++		return 0;
++	if (!of_machine_is_compatible("zte,f7615mv3") &&
++	    !of_machine_is_compatible("zte,zxhn-f7615mv3"))
++		return 0;
++
++	/* The slot is found by name once the NAND partitions are registered. */
++	sg351_mode = true;
++	register_mtd_user(&zx279133_rootfs_notifier);
++	pr_info("zx279133-rootfs: legacy combined kernel1 slot board\n");
++	return 0;
++}
++device_initcall(zx279133_rootfs_probe_legacy_slot);
+ device_initcall(zx279133_rootfs_init);
+ 
+ /* By now the NAND driver has registered its fixed partitions. */
