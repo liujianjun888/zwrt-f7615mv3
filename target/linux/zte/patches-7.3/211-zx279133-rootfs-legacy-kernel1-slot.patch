@@ -1,30 +1,73 @@
-Subject: [PATCH] soc: zte: find the rootfs on legacy combined kernel1 slots (F7615MV3)
+Subject: [PATCH] soc: zte: mount the rootfs from the pinned kernel1 slot (F7615MV3)
 --- a/drivers/soc/zte/zx279133-rootfs.c
 +++ b/drivers/soc/zte/zx279133-rootfs.c
-@@ -352,6 +352,29 @@
+@@ -141,6 +141,39 @@
+ 	return ok;
+ }
+ 
++/*
++ * F7615MV3 and homologous XG-PON/10G-EPON gateways keep the vendor 0x99999999
++ * header plus SquashFS inside the OEM kernel1 slot, which is fixed at
++ * 0x01700000 in flash. The address is pinned here instead of being derived from
++ * partition names or bootloader records, so the rootfs view appears even when
++ * the DTS label or /chosen/versioninfo changes.
++ */
++#define ZX279133_ONU_KERNEL1_OFS	0x01700000
++
++static bool zx279133_onu_fixed_slot_board(void)
++{
++	return of_machine_is_compatible("zte,f7615mv3") ||
++	       of_machine_is_compatible("zte,zxhn-f7615mv3");
++}
++
++static struct mtd_info *zx279133_onu_find_slot(void)
++{
++	int i;
++
++	for (i = 0; i < ZX279133_MAX_MTD; i++) {
++		struct mtd_info *mtd = get_mtd_device(NULL, i);
++
++		if (IS_ERR(mtd))
++			continue;
++		if (mtd_is_partition(mtd) &&
++		    mtd_get_master_ofs(mtd, 0) == ZX279133_ONU_KERNEL1_OFS &&
++		    zx279133_sg351_probe_slot_mtd(mtd, 1))
++			return mtd;
++		put_mtd_device(mtd);
++	}
++	return NULL;
++}
++
+ static struct mtd_info *zx279133_sg351_find_slot(void)
+ {
+ 	const char *bootargs = NULL;
+@@ -159,6 +192,9 @@
+ 			pref_slot = 1;
+ 	}
+ 
++	if (zx279133_onu_fixed_slot_board())
++		return zx279133_onu_find_slot();
++
+ 	order[0] = pref_slot;
+ 	order[1] = pref_slot ^ 1;
+ 
+@@ -352,6 +388,22 @@
  	register_mtd_user(&zx279133_rootfs_notifier);
  	return 0;
  }
 +
-+/*
-+ * Legacy ONU boards (ZTE ZXHN F7615MV3 and homologous XG-PON/10G-EPON models)
-+ * keep the vendor 0x99999999 header plus SquashFS inside a combined slot named
-+ * "kernel1" and never publish the SR1010 versioninfo record. Probe that slot by
-+ * MTD name so the read-only "rootfs" device appears without any bootloader
-+ * cmdline root= handover.
-+ */
++/* Boards whose combined slot sits at a pinned flash address. */
 +static int __init zx279133_rootfs_probe_legacy_slot(void)
 +{
 +	if (sg351_mode || bootinfo.rootfs_size)
 +		return 0;
-+	if (!of_machine_is_compatible("zte,f7615mv3") &&
-+	    !of_machine_is_compatible("zte,zxhn-f7615mv3"))
++	if (!zx279133_onu_fixed_slot_board())
 +		return 0;
 +
-+	/* The slot is found by name once the NAND partitions are registered. */
 +	sg351_mode = true;
 +	register_mtd_user(&zx279133_rootfs_notifier);
-+	pr_info("zx279133-rootfs: legacy combined kernel1 slot board\n");
++	pr_info("zx279133-rootfs: pinned kernel1 slot at %#x\n",
++		ZX279133_ONU_KERNEL1_OFS);
 +	return 0;
 +}
 +device_initcall(zx279133_rootfs_probe_legacy_slot);
