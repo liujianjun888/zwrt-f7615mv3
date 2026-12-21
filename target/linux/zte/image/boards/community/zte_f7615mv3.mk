@@ -34,7 +34,8 @@ define Device/zte_f7615mv3
 	kmod-mt7916-firmware \
 	wpad-openssl \
 	zte-wlan-caldata \
-	luci-app-zte-iptv
+	luci-app-zte-iptv \
+	uboot-envtools
   SUPPORTED_DEVICES := zte,f7615mv3 zte,zxhn-f7615mv3
 endef
 TARGET_DEVICES += zte_f7615mv3
