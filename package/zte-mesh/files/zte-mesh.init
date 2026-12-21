@@ -9,10 +9,12 @@ START=96
 STOP=09
 
 ROOT=${ZTE_MESH_ROOT:-/usr/lib/zte-mesh/root}
-NSRUN=${ZTE_MESH_NSRUN:-/usr/libexec/zte-mesh/ns-run}
+# NSRUN / MESH_SEARCH are filled in by resolve_runtime(): the package carries one build per CPU under
+# arch/<cpu>/ and no entry script, so the paths depend on `uname -m` of the machine the service starts on.
+NSRUN=""
+MESH_SEARCH=""
 ATTACH=${ZTE_MESH_ATTACH:-/usr/libexec/zte-mesh/attach}
 WLAN_SYNC=${ZTE_MESH_WLAN_SYNC:-/usr/libexec/zte-mesh/wlan-sync}
-MESH_SEARCH=${ZTE_MESH_MESH_SEARCH:-/usr/libexec/zte-mesh/mesh-search}
 STA_COLLECT=${ZTE_MESH_STA_COLLECT:-/usr/libexec/zte-mesh/sta-collect}
 RUNDIR=${ZTE_MESH_RUNDIR:-/run/zte-mesh}
 
@@ -808,65 +810,144 @@ write_config() {
 	  echo "bridge=$bridge al_last=$al_last_override emulator=$emulator"; } | tr '\n' ' ' > "$RUNDIR/restart.sig"
 }
 
+# A temporary file for an atomic replace, created in the host parent of the exchange directory rather than
+# inside it: the sandbox runs as the same UID and may pre-place a symlink under any name it can guess, and a
+# write through one would land on a host file as root. Only $RUNDIR is bind-mounted into the chroot, so the
+# parent is out of its reach, and mktemp refuses a name that already exists.
+rundir_tmp() {
+	local dir=${RUNDIR%/*}
+	[ -n "$dir" ] && [ "$dir" != "$RUNDIR" ] || dir=.
+	mktemp "$dir/.zte-mesh.XXXXXX"
+}
+
+# The log level travels as a flag file, not an environment variable: ns-run clears the environment before the
+# daemon starts, so only ZTE_MESH_REAL_* crosses into the sandbox (the trace library reads trace-all the same
+# way). Both start and reload write it, so switching it on the page reaches the running service without a
+# restart -- which is the point: the level is switched on to catch a fault while it is happening.
+write_log_level() {
+	local level tmp
+	config_load zte_mesh
+	config_get level main log_level "info"
+	# quiet is the spelling an earlier patch used for the same thing; a router that already carries it must keep
+	# booting after this image is installed, so it is read as info rather than refused. The page only offers the
+	# two current names (info / debug), and the first save from it writes one of those.
+	[ "$level" = quiet ] && level=info
+	if [ "$level" != debug ]; then
+		rm -f "$RUNDIR/log-debug"
+		return 0
+	fi
+	mkdir -p "$RUNDIR" || return 1
+	tmp=$(rundir_tmp) || return 1
+	: > "$tmp" && mv -fT "$tmp" "$RUNDIR/log-debug" || { rm -f "$tmp"; return 1; }
+}
+
+# The arch/ directory name this machine's build sits in. The same mapping the package's build script uses:
+# aarch64|arm64 -> aarch64, armv7* -> armv7, x86_64 -> x86_64. Any other CPU falls through as `uname -m`
+# said it, so the log can name the machine the kernel reported.
+cpu_arch() {
+	case "$(uname -m)" in
+	aarch64|arm64) echo aarch64 ;;
+	armv7*) echo armv7 ;;
+	x86_64) echo x86_64 ;;
+	*) uname -m ;;
+	esac
+}
+
+# Point NSRUN / MESH_SEARCH at this CPU's builds. Called from runtime_ready() and start_service() rather
+# than once at the top of the file: the host test stubs `uname` in $PATH and asks the question again, so
+# the answer has to be read when the question is asked. ZTE_MESH_NSRUN / ZTE_MESH_MESH_SEARCH still win.
+resolve_runtime() {
+	local arch
+	arch=$(cpu_arch)
+	NSRUN=${ZTE_MESH_NSRUN:-/usr/libexec/zte-mesh/arch/$arch/ns-run}
+	MESH_SEARCH=${ZTE_MESH_MESH_SEARCH:-/usr/libexec/zte-mesh/arch/$arch/mesh-search}
+}
+
+# The arch/ names shipped beside $NSRUN, for the line that explains a missing build: "which machines does
+# this package really carry" is answered by the directories on the box, not by a list in this script.
+carried_arches() {
+	local root=${NSRUN%/*} list="" found
+	root=${root%/*}
+	for found in "$root"/*/; do
+		[ -d "$found" ] || continue
+		found=${found%/}
+		list="$list ${found##*/}"
+	done
+	[ -n "$list" ] || list=" none"
+	printf '%s' "$list"
+}
+
 # The three refusals that belong before procd ever gets an instance, split out of start_service() so the host
 # test can run them without /sys or procd. Each one is its own line because each is repaired differently --
 # see the comments on the three branches below (tests/test_init.sh reads the log line each branch writes).
-launcher_ready() {
-	local launcher launcher_status
-	# One package carries both halves now -- the runtime tarball and, under arch/<cpu>/, one launcher build
-	# per CPU -- so either of these missing is a box somebody edited by hand, not a half-installed one. The
-	# two lines stay apart because the two repairs are not the same: the first says the data is gone, the
-	# second names the file.
+runtime_ready() {
+	local machine
+	resolve_runtime
+	# One package carries the runtime tarball and, under arch/<cpu>/, one build per CPU -- so a missing
+	# $ROOT or a missing build is a box somebody edited by hand, not a half-installed one. The two lines
+	# stay apart because the two repairs are not the same: the first says the data is gone, the second names
+	# the file the package should have put there.
 	[ -d "$ROOT" ] || { log "runtime is not installed (package zte-mesh)"; return 1; }
-	# Asked before "$NSRUN" is ever executed, because ash answers a missing file with 127 -- the same number
-	# the entry script uses for "this CPU is not in the package". Read back on owrt after uninstalling the
-	# launcher package that used to ship separately took both entry names away: the log said the machine had
-	# no build for x86_64, while the truth was a package missing half its files. Nothing about the CPU is
-	# wrong there; reinstall is.
-	[ -x "$NSRUN" ] || { log "$NSRUN is missing from package zte-mesh"; return 1; }
-	# ... and an arch:all package installs everywhere, so nothing at install time refuses a machine whose
-	# CPU the package does not carry. That refusal used to be `DEPENDS:=@(TARGET_zte||TARGET_qualcommax)`;
-	# it is asked here instead, of the entry script the package installs, before any instance exists. The
-	# alternative is procd respawning a 127 every five seconds and a log that never says "architecture".
-	# Only 127 is that answer, so only 127 gets that sentence: the entry script exits 127 when this CPU has
-	# no build in arch/, while any other non-zero is a different problem wearing the same exit. An ELF left
-	# under this name by hand takes --launcher-check as two unknown arguments, prints usage and exits 64 --
-	# and calling that "no build for this machine" sends the reader off to look for an architecture when the
-	# file they should be looking at is the one standing there.
-	launcher_status=0
-	launcher=$("$NSRUN" --launcher-check 2>&1) || launcher_status=$?
-	if [ "$launcher_status" = 127 ]; then
-		log "zte-mesh has no launcher build for $(uname -m): $launcher"
+	# There is no entry script to ask any more, so this is the moment that decides whether this machine has
+	# a build at all. procd respawns a command that exits 127 for ever (respawn 3600 5 0), so the two
+	# reasons a missing build has are named here rather than becoming a five-second loop: the file is not in
+	# the package at all, or it is there and cannot be exec'd. Both lines end with the arch/ names the
+	# package really carries, because "no build for this machine" without that list sends the reader looking
+	# for an architecture they cannot check.
+	machine=$(uname -m)
+	if [ ! -e "$NSRUN" ]; then
+		log "zte-mesh has no build for $machine: $NSRUN is missing from package zte-mesh (this package carries:$(carried_arches))"
 		return 1
 	fi
-	[ "$launcher_status" = 0 ] || {
-		log "$NSRUN --launcher-check exited $launcher_status: $launcher"
+	[ -x "$NSRUN" ] || {
+		log "$NSRUN is not executable on this machine (uname -m says $machine): check its mode (the package installs 755). This package carries:$(carried_arches)"
 		return 1
 	}
 	return 0
 }
 
-# The loader is the first thing that touches the vendor binaries, and the only
-# thing that can tell the kernel from the runtime: CONFIG_COMPAT=y says the
-# kernel can run ARM32 at all, but the private glibc was built for a minimum
-# kernel of its own -- the vendor's was 5.4.0, and this package rebuilds it
-# for 4.4.0 -- and a loader that refuses the kernel answers "FATAL: kernel too
-# old" and exits 127. Ask it here, with --list, which loads every NEEDED
-# library and resolves its symbols without starting the daemon: a failure
-# names the binary and the loader's own reason, and the service does not
-# start, instead of procd respawning a 127 every five seconds. The emulator
-# path is passed in because the lab runs the loader under qemu, where this
-# host cannot execute it directly, so a set emulator skips this check.
-runtime_ready() {
-	local prog prog_out prog_status
-	[ -n "$1" ] && return 0
-	[ -x "$ROOT/lib/ld-linux.so.3" ] || { log "the private ARM32 loader $ROOT/lib/ld-linux.so.3 is missing from package zte-mesh"; return 1; }
-	for prog in db-engine-probe multiapd zte-meshctl; do
-		prog_status=0
-		prog_out=$("$ROOT/lib/ld-linux.so.3" --library-path "$ROOT/lib" --list "$ROOT/bin/$prog" 2>&1) || prog_status=$?
-		[ "$prog_status" = 0 ] || { log "the private ARM32 runtime cannot load $ROOT/bin/$prog (loader exit $prog_status): $prog_out"; return 1; }
-	done
-	return 0
+# Does this kernel exec the 32-bit ARM daemon natively? 1 = yes, 0 = an emulator is needed. Split out of
+# start_service() so the host test can answer it with a stubbed `uname`; the answer depends on the CPU and, on
+# arm64, on the kernel config and nothing else in that function.
+#
+# A 32-bit ARM userland (uname -m says armv7l, armv6l, armv8l ...) is the daemon's own ABI: no COMPAT bit to
+# look for and nothing to emulate. This used to fall into the catch-all branch, which logged "this kernel
+# cannot run the 32-bit ARM daemon" on the one machine that runs it natively -- and, worse, picked up a
+# qemu-arm-static sitting in the private root and put a needless emulation layer under the daemon.
+arm32_native() {
+	case "$(uname -m)" in
+	aarch64|arm64)
+		# /proc/config.gz is the authoritative answer, but most firmware builds (the stock
+		# ImmortalWrt image on an ax3600 among them) do not ship it, and "no answer" must not
+		# be read as "no COMPAT": a board that does support it would then be pushed onto the
+		# emulator, which is not in the package, and the service would fail with execv errno=8
+		# for no reason. So when the config is missing, ask the kernel directly: exec the
+		# 32-bit loader with no arguments. Where ELF32 works it prints its own usage text;
+		# where it does not the shell falls back to reading the file as a script and reports a
+		# syntax error instead. Same trick the shell uses, just read on purpose.
+		if (zcat /proc/config.gz 2>/dev/null || cat /proc/config 2>/dev/null) | grep -q '^CONFIG_COMPAT=y$'; then
+			echo 1
+		elif [ -x "$ROOT/lib/ld-linux.so.3" ] &&
+			case "$("$ROOT/lib/ld-linux.so.3" 2>&1)" in
+			*sage:*) true ;;
+			*) false ;;
+			esac
+		then
+			echo 1
+		else
+			echo 0
+		fi
+		;;
+	armv*)
+		# 32-bit ARM userland: the daemon's own ABI, so no kernel question to ask. `armv*` cannot match
+		# the arm64 names above, and it stops at a bare `arm` -- no OpenWrt target reports that.
+		echo 1
+		;;
+	*)
+		# x86-64 and the other non-ARM CPUs can never run it natively.
+		echo 0
+		;;
+	esac
 }
 
 # The model this router advertises as its 1905 identity. A real ZTE child checks the vendor and market code
@@ -903,9 +984,10 @@ start_service() {
 	config_load zte_mesh
 	config_get_bool enabled main enabled 0
 	[ "$enabled" = 1 ] || return 0
+	resolve_runtime
 	config_get bridge main bridge br-lan
 	[ -d "/sys/class/net/$bridge/bridge" ] || { log "bridge $bridge does not exist"; return 1; }
-	launcher_ready || return 1
+	runtime_ready || return 1
 	write_config || return 1
 	config_get role main mesh_role ""
 	config_get apply_local main apply_local ""
@@ -977,31 +1059,8 @@ start_service() {
 	if [ "$emulator" = none ]; then
 		emulator=""
 	elif [ -z "$emulator" ]; then
-		compat=0
-		case "$(uname -m)" in
-		aarch64|arm64)
-			# /proc/config.gz is the authoritative answer, but most firmware builds (the stock
-			# ImmortalWrt image on an ax3600 among them) do not ship it, and "no answer" must not
-			# be read as "no COMPAT": a board that does support it would then be pushed onto the
-			# emulator, which is not in the package, and the service would fail with execv errno=8
-			# for no reason. So when the config is missing, ask the kernel directly: exec the
-			# 32-bit loader with no arguments. Where ELF32 works it prints its own usage text;
-			# where it does not the shell falls back to reading the file as a script and reports a
-			# syntax error instead. Same trick the shell uses, just read on purpose.
-			if (zcat /proc/config.gz 2>/dev/null || cat /proc/config 2>/dev/null) | grep -q '^CONFIG_COMPAT=y$'; then
-				compat=1
-			elif [ -x "$ROOT/lib/ld-linux.so.3" ]; then
-				case "$("$ROOT/lib/ld-linux.so.3" 2>&1)" in
-					*sage:*) compat=1 ;;
-					*) compat=0 ;;
-				esac
-			fi
-			;;
-		*)
-			# x86-64 and anything else can never run the ARM32 daemon natively.
-			compat=0
-			;;
-		esac
+		# Native or emulated: arm32_native() above holds the table (and why armv7l is on the native side).
+		compat=$(arm32_native)
 		if [ "$compat" = 0 ]; then
 			# The emulator is exec'd after the chroot, so it has to live inside the private root;
 			# the value passed on is the path as the sandbox sees it.
@@ -1048,14 +1107,16 @@ start_service() {
 	emulated=""
 	[ -n "$emulator" ] && emulated="ZTE_MESH_EMULATED_LAB=1 ZTE_MESH_QEMU=$emulator"
 
-	runtime_ready "$emulator" || return 1
-
 	procd_open_instance controller
 	procd_set_param command "$NSRUN" "$ROOT" /lib/ld-linux.so.3 --library-path /lib /bin/db-engine-probe --controller-service
 	# The identity a real ZTE child accepts (REAL_CHILD.md section 2): this router's public vendor and
 	# model (no serial) and the child's market code, as mreplay.py --identity passes them. Without them
 	# the child rejects the ZTE layer (reason=1/2): no ZTE node data, no LED or reboot actions.
 	real_model=$(model_for_radio "$(radio_class)")
+	# Info keeps the transitions and the failures; the ten-second poll successes and every received
+	# frame are debug. The level is a flag file in the exchange directory (write_log_level), not an
+	# environment variable: ns-run clears the environment, so a variable set here would not arrive.
+	write_log_level || log "could not write $RUNDIR/log-debug; the log level stays as it was"
 	procd_set_param env ZTE_MESH_REAL_MANUFACTURER=ZTE "ZTE_MESH_REAL_MODEL=$real_model" \
 		ZTE_MESH_REAL_MARKET_SIGN=8000 "ZTE_MESH_AL_LAST=$al_last" $emulated
 	procd_set_param respawn 3600 5 0
@@ -1147,6 +1208,9 @@ reload_service() {
 		stop
 		return 1
 	fi
+	# Before the signature is compared: the level reaches the running processes through this file, so a save
+	# takes effect even when nothing about the instance set changed (and no restart is needed for it).
+	write_log_level || log "could not write $RUNDIR/log-debug; the log level stays as it was"
 	new=$(cat "$RUNDIR/restart.sig" 2>/dev/null)
 	# Values are picked up by the running controller. A different VersionMode, or an optional policy key that appeared
 	# or disappeared (the service reads those once at start), needs a restart.
@@ -1159,5 +1223,6 @@ stop_service() {
 	ip link del lab-peer >/dev/null 2>&1
 	# The plan describes a state the next start publishes again; keeping it could re-apply a stale profile.
 	# The same holds for the station counts: an old table beside a daemon that no longer runs would be answered from.
-	rm -f "$RUNDIR/state.json" "$RUNDIR/config" "$RUNDIR/restart.sig" "$RUNDIR/wlan-plan" "$RUNDIR/ap-sta"
+	rm -f "$RUNDIR/state.json" "$RUNDIR/config" "$RUNDIR/restart.sig" "$RUNDIR/wlan-plan" "$RUNDIR/ap-sta" \
+		"$RUNDIR/log-debug"
 }
