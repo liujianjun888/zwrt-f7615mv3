@@ -256,7 +256,7 @@
 			partition@0 {
 				label = "u-boot";
 				reg = <0x00000000 0x00300000>;
-				read-only;
+				/* 去只读：允许从 Linux 侧写 mtd0（SPL/U-Boot + env@0x280000） */
 			};
 
 			partition@300000 {
