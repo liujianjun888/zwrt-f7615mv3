@@ -85,9 +85,9 @@ jobs:
           mkdir -p out
           cp -v bin/targets/zte/zx279133/*.itb out/ 2>/dev/null || true
           cp -v bin/targets/zte/zx279133/*.bin out/ 2>/dev/null || true
-          cp -v bin/targets/zte/zx279133/packages/zte-meshd-*.apk out/ 2>/dev/null || true
-          cp -v bin/targets/zte/zx279133/packages/luci-app-zte-mesh-*.apk out/ 2>/dev/null || true
-          cp -v bin/targets/zte/zx279133/packages/luci-i18n-zte-mesh-*.apk out/ 2>/dev/null || true
+          for pat in 'zte-meshd-*.apk' 'luci-app-zte-mesh-*.apk' 'luci-i18n-zte-mesh-*.apk'; do
+            find bin/packages bin/targets -name "$pat" -exec cp -v {} out/ \; 2>/dev/null || true
+          done
           cp -v bin/targets/zte/zx279133/sha256sums out/ 2>/dev/null || true
           cp -v .config out/config.used 2>/dev/null || true
           tail -n 300 build.log > out/build_tail.log 2>/dev/null || true
